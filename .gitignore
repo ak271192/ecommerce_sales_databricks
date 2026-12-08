@@ -1,0 +1,20 @@
+# Python / tooling
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local Spark output
+spark-warehouse/
+metastore_db/
+derby.log
+.local_warehouse/
+
+# Source data is not redistributed: put the three files in data/ (see README)
+data/*
+!data/.gitkeep
+
+# OS
+.DS_Store

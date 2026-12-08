@@ -1,0 +1,46 @@
+# Databricks Asset Bundle: deploys the notebooks as one job with a task per step.
+#   databricks bundle deploy -t dev
+#   databricks bundle run ecommerce_sales_pipeline -t dev
+bundle:
+  name: ecommerce_sales
+
+variables:
+  source_dir:
+    default: /Volumes/main/ecommerce_sales/landing
+  database:
+    default: main.ecommerce_sales
+
+resources:
+  jobs:
+    ecommerce_sales_pipeline:
+      name: ecommerce-sales-pipeline
+      parameters:
+        - name: source_dir
+          default: ${var.source_dir}
+        - name: database
+          default: ${var.database}
+      tasks:
+        - task_key: raw_tables
+          notebook_task:
+            notebook_path: ./notebooks/01_raw_tables.py
+        - task_key: enriched_customers_products
+          depends_on: [{ task_key: raw_tables }]
+          notebook_task:
+            notebook_path: ./notebooks/02_enriched_customers_products.py
+        - task_key: enriched_orders
+          depends_on: [{ task_key: enriched_customers_products }]
+          notebook_task:
+            notebook_path: ./notebooks/03_enriched_orders.py
+        - task_key: profit_aggregate
+          depends_on: [{ task_key: enriched_orders }]
+          notebook_task:
+            notebook_path: ./notebooks/04_profit_aggregate.py
+        - task_key: sql_aggregates
+          depends_on: [{ task_key: profit_aggregate }]
+          notebook_task:
+            notebook_path: ./notebooks/05_sql_aggregates.py
+
+targets:
+  dev:
+    mode: development
+    default: true

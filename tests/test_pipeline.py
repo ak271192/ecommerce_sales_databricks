@@ -167,6 +167,49 @@ def test_run_all_fails_when_too_many_lines_are_quarantined(spark, cfg):
     assert spark.table(cfg.table(C.QUARANTINE_ORDERS)).count() == 1
 
 
+def _persisted_rdd_count(spark):
+    return spark.sparkContext._jsc.getPersistentRDDs().size()
+
+
+@pytest.fixture
+def written_plans(monkeypatch):
+    """Record the physical plan of every DataFrame the pipeline writes."""
+    plans = {}
+    real_write = pipeline.write_table
+
+    def spy(df, table, *args, **kwargs):
+        plans[table.split(".")[-1]] = df._jdf.queryExecution().executedPlan().toString()
+        real_write(df, table, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "write_table", spy)
+    return plans
+
+
+@pytest.mark.parametrize(
+    "table",
+    [C.ENRICHED_CUSTOMERS, C.ENRICHED_PRODUCTS, C.QUARANTINE_ORDERS, C.ENRICHED_ORDERS],
+)
+def test_each_step_cleans_the_order_lines_only_once(spark, cfg, written_plans, table):
+    # Every table a step writes must read one stored copy of the checked lines;
+    # otherwise each write (and the quarantine-ratio count) repeats the dedupe,
+    # windows and joins.
+    pipeline.build_raw_tables(spark, cfg)
+    pipeline.build_enriched_dimensions(spark, cfg)
+    pipeline.build_enriched_orders(spark, cfg)
+
+    assert "InMemoryTableScan" in written_plans[table]
+    assert _persisted_rdd_count(spark) == 0  # the stored copy is released
+
+
+def test_stored_order_lines_are_released_when_the_quarantine_limit_stops_the_job(spark, cfg):
+    strict = dataclasses.replace(cfg, max_quarantine_ratio=0.1)
+    pipeline.build_raw_tables(spark, strict)
+    pipeline.build_enriched_dimensions(spark, strict)
+    with pytest.raises(DataQualityError):
+        pipeline.build_enriched_orders(spark, strict)
+    assert _persisted_rdd_count(spark) == 0
+
+
 def test_run_all_quarantines_lines_priced_far_above_the_list_price(spark, landing, cfg):
     orders = json.loads((landing / C.ORDERS_FILE).read_text())
     orders[0]["Price"] = 10.0 * 1000  # P1 lists at 10-11: decimal point lost

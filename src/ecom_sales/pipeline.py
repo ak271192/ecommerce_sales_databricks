@@ -2,14 +2,15 @@
 previous step, so every Databricks notebook / job task can run on its own."""
 
 import logging
-from typing import Dict
+from contextlib import contextmanager
+from typing import Dict, Iterator, Tuple
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from ecom_sales import config as C
 from ecom_sales.aggregation import build_profit_aggregate
-from ecom_sales.cleaning import clean_orders
+from ecom_sales.cleaning import check_orders, split_checked_orders
 from ecom_sales.enrichment import enrich_customers, enrich_orders, enrich_products
 from ecom_sales.exceptions import DataQualityError
 from ecom_sales.readers import read_customers, read_orders, read_products
@@ -46,22 +47,33 @@ def configure_session(spark: SparkSession) -> None:
     spark.conf.set("spark.sql.legacy.timeParserPolicy", "CORRECTED")
 
 
-def _clean_orders(spark: SparkSession, cfg: C.PipelineConfig):
+@contextmanager
+def _clean_orders(spark: SparkSession, cfg: C.PipelineConfig) -> Iterator[Tuple[DataFrame, DataFrame]]:
+    """Yield (valid, rejected) order lines, checked once.
+
+    Checking is the expensive step (dedupe, two windows, a join) and every write or
+    count would otherwise repeat it, so the checked lines are persisted for the
+    duration of the step and released afterwards, also when the step fails.
+    """
     configure_session(spark)
-    return clean_orders(
+    checked = check_orders(
         spark.table(cfg.table(C.RAW_ORDERS)), spark.table(cfg.table(C.RAW_PRODUCTS))
-    )
+    ).persist()
+    try:
+        yield split_checked_orders(checked)
+    finally:
+        checked.unpersist()
 
 
 # Task 2 -----------------------------------------------------------------------
 def build_enriched_dimensions(spark: SparkSession, cfg: C.PipelineConfig) -> Dict[str, int]:
     """Enriched customers and products."""
-    orders_valid, _ = _clean_orders(spark, cfg)
-    customers = enrich_customers(spark.table(cfg.table(C.RAW_CUSTOMERS)), orders_valid)
-    products = enrich_products(spark.table(cfg.table(C.RAW_PRODUCTS)), orders_valid)
+    with _clean_orders(spark, cfg) as (orders_valid, _):
+        customers = enrich_customers(spark.table(cfg.table(C.RAW_CUSTOMERS)), orders_valid)
+        products = enrich_products(spark.table(cfg.table(C.RAW_PRODUCTS)), orders_valid)
 
-    write_table(customers, cfg.table(C.ENRICHED_CUSTOMERS), cfg.table_format)
-    write_table(products, cfg.table(C.ENRICHED_PRODUCTS), cfg.table_format)
+        write_table(customers, cfg.table(C.ENRICHED_CUSTOMERS), cfg.table_format)
+        write_table(products, cfg.table(C.ENRICHED_PRODUCTS), cfg.table_format)
     return {
         C.ENRICHED_CUSTOMERS: spark.table(cfg.table(C.ENRICHED_CUSTOMERS)).count(),
         C.ENRICHED_PRODUCTS: spark.table(cfg.table(C.ENRICHED_PRODUCTS)).count(),
@@ -86,18 +98,18 @@ def build_enriched_orders(spark: SparkSession, cfg: C.PipelineConfig) -> Dict[st
     Raises DataQualityError, after writing the quarantine table but before writing
     enriched_orders, if more than ``cfg.max_quarantine_ratio`` of the lines fail.
     """
-    orders_valid, orders_rejected = _clean_orders(spark, cfg)
-    write_table(orders_rejected, cfg.table(C.QUARANTINE_ORDERS), cfg.table_format)
-    _check_quarantine_ratio(
-        spark.table(cfg.table(C.QUARANTINE_ORDERS)).count(), orders_valid.count(), cfg
-    )
+    with _clean_orders(spark, cfg) as (orders_valid, orders_rejected):
+        write_table(orders_rejected, cfg.table(C.QUARANTINE_ORDERS), cfg.table_format)
+        _check_quarantine_ratio(
+            spark.table(cfg.table(C.QUARANTINE_ORDERS)).count(), orders_valid.count(), cfg
+        )
 
-    enriched = enrich_orders(
-        orders_valid,
-        spark.table(cfg.table(C.ENRICHED_CUSTOMERS)),
-        spark.table(cfg.table(C.ENRICHED_PRODUCTS)),
-    )
-    write_table(enriched, cfg.table(C.ENRICHED_ORDERS), cfg.table_format)
+        enriched = enrich_orders(
+            orders_valid,
+            spark.table(cfg.table(C.ENRICHED_CUSTOMERS)),
+            spark.table(cfg.table(C.ENRICHED_PRODUCTS)),
+        )
+        write_table(enriched, cfg.table(C.ENRICHED_ORDERS), cfg.table_format)
 
     written = spark.table(cfg.table(C.ENRICHED_ORDERS))
     stats = {

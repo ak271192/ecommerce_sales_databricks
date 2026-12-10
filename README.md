@@ -14,7 +14,7 @@ src/ecom_sales/
   pipeline.py               orchestration, one function per task
   writers.py, utils.py, exceptions.py
 notebooks/                  Databricks notebooks 00_config ... 05_sql_aggregates
-tests/                      pytest unit, end-to-end and integration tests (263 tests)
+tests/                      pytest unit, end-to-end and integration tests (268 tests)
 scripts/run_local.py        run everything locally and print the SQL outputs
 databricks.yml              Asset Bundle: a 5-task job (one task per notebook)
 ```
@@ -175,6 +175,7 @@ Known limitations: a digit that *replaced* a letter cannot be recovered (`Bi1l` 
 ## Performance and scalability
 * Explicit schema for JSON, so Spark skips the inference pass.
 * Dimensions are one row per key and broadcast-joined to orders. This avoids a shuffle of the large table and cannot fan out rows (this is tested).
+* Order lines are checked once per step. The check (dedupe, two window functions, a join) is persisted while a step writes its tables and counts them, then released, also when the step fails. Without this Spark would recompute it for every write and count (this is tested).
 * Money is DECIMAL, which gives exact sums with no floating-point drift across partitions.
 * Each notebook reads the previous step's table, so tasks can be retried independently in the job.
 * At this volume (10k orders) partitioning would only add small files. At scale, partition or liquid-cluster `enriched_orders` by `order_year`.

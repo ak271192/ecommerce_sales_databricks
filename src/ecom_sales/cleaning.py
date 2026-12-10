@@ -231,12 +231,23 @@ def _distinct_count(name: str, window: Window) -> Column:
 def clean_orders(
     orders_raw: DataFrame, products_raw: Optional[DataFrame] = None
 ) -> Tuple[DataFrame, DataFrame]:
-    """Type, standardise and validate order lines.
+    """Type, standardise and validate order lines (see ``check_orders``).
 
     Returns:
         (valid_orders, rejected_orders). Rejected rows carry a ``dq_errors`` array
         with every rule they broke, so they can be written to a quarantine table
         rather than silently dropped.
+    """
+    return split_checked_orders(check_orders(orders_raw, products_raw))
+
+
+def check_orders(orders_raw: DataFrame, products_raw: Optional[DataFrame] = None) -> DataFrame:
+    """Type, standardise and validate order lines.
+
+    Returns every line with a ``dq_errors`` array (empty when the line is valid).
+    This is the expensive step (dedupe, two windows, a join), so a caller that needs
+    both the valid and the rejected lines should persist the result once and then
+    call ``split_checked_orders``.
 
     Rules:
         * Exact duplicate rows (as delivered, before any cleansing) are removed.
@@ -324,10 +335,13 @@ def clean_orders(
         typed = typed.join(F.broadcast(list_prices), "product_id", "left")
 
     errors = F.array(*[F.when(cond, F.lit(msg)) for msg, cond in _dq_rules()])
-    flagged = typed.withColumn("dq_errors", F.filter(errors, lambda e: e.isNotNull())).select(
+    return typed.withColumn("dq_errors", F.filter(errors, lambda e: e.isNotNull())).select(
         *output_columns, "dq_errors"
     )
 
+
+def split_checked_orders(flagged: DataFrame) -> Tuple[DataFrame, DataFrame]:
+    """Split the output of ``check_orders`` into (valid, rejected) order lines."""
     valid = flagged.filter(F.size("dq_errors") == 0).drop("dq_errors")
     rejected = flagged.filter(F.size("dq_errors") > 0).withColumn(
         "_rejected_at", F.current_timestamp()

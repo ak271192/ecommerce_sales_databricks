@@ -11,3 +11,7 @@ class DataSourceError(PipelineError):
 
 class SchemaValidationError(PipelineError):
     """A source or intermediate DataFrame does not have the expected columns."""
+
+
+class DataQualityError(PipelineError):
+    """Too much of a delivery failed data-quality rules to publish the results."""

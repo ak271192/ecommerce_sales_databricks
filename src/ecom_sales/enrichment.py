@@ -3,7 +3,7 @@
 from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
 
-from ecom_sales.cleaning import MONEY_TYPE, clean_person_name
+from ecom_sales.cleaning import MONEY_TYPE, clean_person_name, clean_phone, clean_us_postal_code
 from ecom_sales.config import UNKNOWN
 from ecom_sales.readers import CUSTOMER_COLUMNS, PRODUCT_COLUMNS
 from ecom_sales.utils import trim_strings, validate_columns
@@ -70,6 +70,9 @@ def enrich_customers(customers_raw: DataFrame, orders_clean: DataFrame) -> DataF
     * ``customer_name`` is cleansed (see ``clean_person_name``); the original is kept
       in ``customer_name_raw`` for audit.
     * ``email`` is lower-cased; strings are trimmed and blanks become NULL.
+    * ``phone`` values corrupted in the spreadsheet (``#ERROR!``, ``-4998``, too few
+      digits) become NULL (see ``clean_phone``); valid numbers are kept as delivered.
+    * US postal codes that lost their leading zero in Excel are padded to 5 digits.
     * Rows without a customer_id are dropped (they cannot be joined to anything).
     * If a customer_id appears more than once, the row with a non-null name wins
       (deterministic tie-break on name).
@@ -83,13 +86,13 @@ def enrich_customers(customers_raw: DataFrame, orders_clean: DataFrame) -> DataF
         clean_person_name(F.col("customer_name")).alias("customer_name"),
         F.col("customer_name").alias("customer_name_raw"),
         F.lower(F.col("email")).alias("email"),
-        "phone",
+        clean_phone(F.col("phone")).alias("phone"),
         "address",
         "segment",
         "country",
         "city",
         "state",
-        "postal_code",
+        clean_us_postal_code(F.col("postal_code"), F.col("country")).alias("postal_code"),
         "region",
     ).filter(F.col("customer_id").isNotNull())
 

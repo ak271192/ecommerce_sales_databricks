@@ -6,7 +6,10 @@
 # MAGIC 2. customer name and country
 # MAGIC 3. product category and sub-category
 # MAGIC
-# MAGIC Rows failing data-quality rules go to `quarantine_orders` with a `dq_errors` array.
+# MAGIC Rows failing data-quality rules (including implausible profit or price) go to
+# MAGIC `quarantine_orders` with a `dq_errors` array. If more than 5% of lines fail, the task
+# MAGIC stops with `DataQualityError` after writing the quarantine table, so later tasks never
+# MAGIC publish figures from a broken delivery.
 # MAGIC Orders whose product is missing from the product master are kept with category `Unknown`.
 
 # COMMAND ----------

@@ -2,10 +2,16 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
-from conftest import order, string_order
+from conftest import order, product, string_order
 from pyspark.sql import functions as F
 
-from ecom_sales.cleaning import clean_orders, clean_person_name, parse_source_date, to_money
+from ecom_sales.cleaning import (
+    clean_orders,
+    clean_person_name,
+    clean_phone,
+    parse_source_date,
+    to_money,
+)
 from ecom_sales.exceptions import SchemaValidationError
 
 
@@ -59,6 +65,38 @@ NAME_CASES = [
 @pytest.mark.parametrize("raw, expected", NAME_CASES)
 def test_clean_person_name(spark, raw, expected):
     assert _apply(spark, clean_person_name, [raw], "string") == [expected]
+
+
+# ------------------------------------------------------------- phones --------
+# Inputs are real values from Customer.xlsx unless noted.
+PHONE_CASES = [
+    # valid numbers are kept exactly as delivered, whatever the format
+    ("(674)013-3817x46967", "(674)013-3817x46967"),
+    ("016.495.1634x0752", "016.495.1634x0752"),
+    ("001-234-567-8901x2345", "001-234-567-8901x2345"),
+    ("7258076391", "7258076391"),
+    ("+1-202-555-0143", "+1-202-555-0143"),  # not in the data, but valid
+    ("563679462", "563679462"),  # 9 digits: maybe a lost leading 0, not guessed
+    # spreadsheet error codes: the number was lost on export
+    ("#ERROR!", None),
+    ("#VALUE!", None),
+    ("#REF!", None),
+    ("#N/A", None),
+    ("#NAME?", None),
+    # a number like 555-1234 evaluated as a subtraction
+    ("-4998", None),
+    ("-6181", None),
+    # too few digits to be a phone number
+    ("123", None),
+    ("x1234", None),
+    ("", None),
+    (None, None),
+]
+
+
+@pytest.mark.parametrize("raw, expected", PHONE_CASES)
+def test_clean_phone(spark, raw, expected):
+    assert _apply(spark, clean_phone, [raw], "string") == [expected]
 
 
 # ------------------------------------------------------------- money ---------
@@ -121,7 +159,8 @@ def test_parse_source_date(spark, raw, expected):
 # ------------------------------------------------------------- orders --------
 def test_clean_orders_types_and_derives_year(make_orders):
     valid, rejected = clean_orders(
-        make_orders([order(order_id=" ca-2016-122581 ", customer_id="jk-15370 ", profit=63.694)])
+        make_orders([order(order_id=" ca-2016-122581 ", customer_id="jk-15370 ", price=573.17,
+                           profit=63.694)])
     )
     assert rejected.count() == 0
     row = valid.collect()[0]
@@ -221,7 +260,7 @@ def test_parse_source_date_rejects_future_dates(spark):
     [
         {"discount": 0.0},
         {"discount": 1.0},
-        {"price": 0.0},
+        {"price": 0.0, "profit": 0.0},
         {"quantity": 1},
         {"order_date": "21/8/2016", "ship_date": "21/8/2016"},  # shipped same day
         {"order_date": "29/2/2016", "ship_date": "1/3/2016"},
@@ -284,16 +323,22 @@ def test_clean_orders_blank_ship_date_is_missing_not_invalid(make_orders):
 
 
 # ------------------------------------------------------------ duplicates ----
-def test_clean_orders_keeps_lines_that_only_match_after_cleansing(make_orders):
-    rows = [
-        order(row_id=1, price=10.001),
-        order(row_id=2, price=10.004),  # both round to 10.00 but are different lines
-        order(row_id=3, order_id="ca-1 "),
-        order(row_id=4, order_id="CA-1"),
-    ]
-    valid, rejected = clean_orders(make_orders(rows))
-    assert rejected.count() == 0
-    assert sorted(r.row_id for r in valid.collect()) == [1, 2, 3, 4]
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ({"price": 10.001}, {"price": 10.004}),  # both round to 10.00
+        ({"order_id": "ca-1 "}, {"order_id": "CA-1"}),  # same after trim + upper-case
+    ],
+)
+def test_clean_orders_does_not_merge_lines_that_only_match_after_cleansing(
+    make_orders, first, second
+):
+    # The source disagrees with itself, so neither line may be silently dropped:
+    # both are quarantined for review.
+    valid, rejected = clean_orders(make_orders([order(**first), order(**second)]))
+    assert valid.count() == 0
+    errors = [r.dq_errors for r in rejected.select("dq_errors").collect()]
+    assert errors == [["row_id is not unique"]] * 2
 
 
 def test_clean_orders_quarantines_conflicting_lines_with_the_same_row_id(make_orders):
@@ -313,3 +358,137 @@ def test_clean_orders_output_has_no_helper_columns(make_orders):
     valid, rejected = clean_orders(make_orders([order(row_id=1), order(row_id=2, quantity=0)]))
     assert not [c for c in valid.columns if c.startswith("_")]
     assert [c for c in rejected.columns if c.startswith("_")] == ["_rejected_at"]
+
+
+# ------------------------------------------------- implausible amounts -------
+# Real examples from Orders.json: the decimal point was lost (54.04 -> 5404).
+@pytest.mark.parametrize(
+    "price, profit, error",
+    [
+        (203.52, 5404.0, "profit greater than price"),  # row 3111
+        (249.75, 445.0, "profit greater than price"),  # row 4395
+        (56.57, -7426.0, "loss more than 5x price"),  # row 9686
+        (224.94, -16438.0, "loss more than 5x price"),  # row 4111
+        (0.0, 1.0, "profit greater than price"),
+        (0.0, -3.0, "loss more than 5x price"),  # free item at a loss: needs review
+    ],
+)
+def test_clean_orders_quarantines_implausible_profit(make_orders, price, profit, error):
+    valid, rejected = clean_orders(make_orders([order(row_id=1), order(row_id=2, price=price,
+                                                                       profit=profit)]))
+    assert [r.row_id for r in valid.collect()] == [1]
+    assert [r.dq_errors for r in rejected.select("dq_errors").collect()] == [[error]]
+
+
+@pytest.mark.parametrize(
+    "price, profit",
+    [
+        (100.0, 100.0),  # profit equal to price: the limit, still valid
+        (100.0, -500.0),  # loss of exactly 5x price: the limit, still valid
+        (1.62, -4.47),  # worst genuine loss in the data (-2.76x)
+        (0.0, 0.0),
+    ],
+)
+def test_clean_orders_accepts_plausible_profit(make_orders, price, profit):
+    valid, rejected = clean_orders(make_orders([order(price=price, profit=profit)]))
+    assert rejected.count() == 0 and valid.count() == 1
+
+
+# ------------------------------------------- price vs product list price -----
+@pytest.mark.parametrize(
+    "list_price, quantity, price, quarantined",
+    [
+        ("58.924", 4, 94278.0, True),  # row 6830: ~400x the list price
+        ("10.0", 2, 400.0, False),  # 2 x 10.00 x 20 = exactly the limit
+        ("10.0", 2, 400.02, True),  # just above 20x
+        ("10.0", 2, 20.0, False),  # normal line
+        ("10.0", 3, 150.0, False),  # 5x: the highest genuine ratio in the data
+    ],
+)
+def test_clean_orders_checks_price_against_list_price(make_orders, make_products, list_price,
+                                                       quantity, price, quarantined):
+    products = make_products([product("P1", price_per_product=list_price)])
+    valid, rejected = clean_orders(
+        make_orders([order(product_id="P1", quantity=quantity, price=price, profit=0.0)]),
+        products,
+    )
+    errors = [r.dq_errors for r in rejected.select("dq_errors").collect()]
+    assert errors == ([["price far above list price"]] if quarantined else [])
+    assert valid.count() == (0 if quarantined else 1)
+
+
+def test_list_price_check_uses_highest_price_of_duplicate_products(make_orders, make_products):
+    products = make_products([
+        product("P1", product_name="A", price_per_product="1.0"),
+        product(" p1 ", product_name="B", price_per_product="10.0"),  # same id after cleansing
+    ])
+    valid, _ = clean_orders(make_orders([order(product_id="P1", quantity=1, price=150.0,
+                                               profit=0.0)]), products)
+    assert valid.count() == 1  # 15x the highest list price: within the limit
+
+
+@pytest.mark.parametrize("list_price", ["not-a-number", None, "0"])
+def test_list_price_check_skips_products_without_a_usable_price(make_orders, make_products,
+                                                                list_price):
+    products = make_products([product("P1", price_per_product=list_price)])
+    valid, rejected = clean_orders(make_orders([order(product_id="P1", price=99999.0,
+                                                      profit=0.0)]), products)
+    assert rejected.count() == 0
+
+
+def test_list_price_check_skips_unknown_products_and_needs_the_product_table(make_orders,
+                                                                             make_products):
+    line = order(product_id="P404", quantity=1, price=99999.0, profit=0.0)
+    valid, _ = clean_orders(make_orders([line]), make_products([product("P1")]))
+    assert valid.count() == 1  # not in the master: kept, labelled Unknown later
+    valid, _ = clean_orders(make_orders([order(product_id="P1", price=99999.0, profit=0.0)]))
+    assert valid.count() == 1  # no product table given: check not applied
+
+
+# ---------------------------------------------------------- ship mode -------
+@pytest.mark.parametrize("ship_mode", ["Standard Class", "Second Class", "First Class",
+                                       "Same Day", "  Same Day "])
+def test_clean_orders_accepts_known_ship_modes(make_orders, ship_mode):
+    valid, rejected = clean_orders(make_orders([order(ship_mode=ship_mode)]))
+    assert rejected.count() == 0
+    assert valid.collect()[0].ship_mode == ship_mode.strip()
+
+
+@pytest.mark.parametrize("ship_mode", ["Standrd Class", "standard class", "Express", "", None])
+def test_clean_orders_quarantines_unknown_ship_modes(make_orders, ship_mode):
+    _, rejected = clean_orders(make_orders([order(ship_mode=ship_mode)]))
+    assert [r.dq_errors for r in rejected.select("dq_errors").collect()] == [
+        ["ship_mode not recognised"]
+    ]
+
+
+# -------------------------------------------------- order consistency -------
+@pytest.mark.parametrize(
+    "second_line",
+    [
+        {"customer_id": "C2"},
+        {"order_date": "22/8/2016", "ship_date": "25/8/2016"},
+        {"ship_mode": "Same Day"},
+    ],
+)
+def test_clean_orders_quarantines_every_line_of_an_inconsistent_order(make_orders,
+                                                                      second_line):
+    rows = [
+        order(row_id=1, order_id="O1", product_id="P1"),
+        order(**{"row_id": 2, "order_id": "O1", "product_id": "P2", **second_line}),
+        order(row_id=3, order_id="O2"),
+    ]
+    valid, rejected = clean_orders(make_orders(rows))
+    assert [r.row_id for r in valid.collect()] == [3]
+    errors = {r.row_id: r.dq_errors for r in rejected.select("row_id", "dq_errors").collect()}
+    assert errors == {1: ["order_id has conflicting customer, date or ship mode"],
+                      2: ["order_id has conflicting customer, date or ship mode"]}
+
+
+def test_clean_orders_lines_of_one_order_may_differ_in_product_and_amounts(make_orders):
+    rows = [
+        order(row_id=1, order_id="O1", product_id="P1", quantity=1, price=10.0),
+        order(row_id=2, order_id="O1", product_id="P2", quantity=3, price=99.0, discount=0.2),
+    ]
+    valid, rejected = clean_orders(make_orders(rows))
+    assert rejected.count() == 0 and valid.count() == 2

@@ -75,6 +75,37 @@ def test_enrich_customers_keeps_null_name(make_customers, orders_clean):
     assert rows[0].customer_name is None
 
 
+def test_enrich_customers_nulls_corrupted_phones_but_keeps_the_customer(make_customers,
+                                                                         orders_clean):
+    customers = make_customers([
+        customer("C1", phone="#ERROR!"),
+        customer("C2", phone="-4998"),
+        customer("C3", phone=" (674)013-3817x46967 "),
+    ])
+    out = {r.customer_id: r.phone for r in enrich_customers(customers, orders_clean).collect()}
+    assert out == {"C1": None, "C2": None, "C3": "(674)013-3817x46967"}
+
+
+@pytest.mark.parametrize(
+    "country, postal_code, expected",
+    [
+        ("United States", "2149", "02149"),  # Massachusetts: leading zero lost in Excel
+        ("United States", "8701", "08701"),  # New Jersey
+        ("United States", "501", "00501"),
+        ("United States", "80027", "80027"),
+        ("United States", "80027-1234", "80027-1234"),  # ZIP+4 kept
+        ("United States", "ABC12", "ABC12"),  # not digits: not guessed
+        ("Canada", "1234", "1234"),  # other countries have other formats
+        ("United States", None, None),
+    ],
+)
+def test_enrich_customers_restores_leading_zeros_in_us_postal_codes(make_customers,
+                                                                    orders_clean, country,
+                                                                    postal_code, expected):
+    customers = make_customers([customer("C1", country=country, postal_code=postal_code)])
+    assert enrich_customers(customers, orders_clean).collect()[0].postal_code == expected
+
+
 # ------------------------------------------------------------- products ------
 def test_enrich_products_dedupes_ids_deterministically(make_products, orders_clean):
     products = make_products([

@@ -8,12 +8,18 @@ Data-quality issues found when profiling the source data (see README):
 * Profit values carry floating-point noise (``0.30000000000000004``).
 """
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
 
-from ecom_sales.config import EARLIEST_VALID_DATE, SOURCE_DATE_FORMAT
+from ecom_sales.config import (
+    EARLIEST_VALID_DATE,
+    MAX_LOSS_TO_PRICE,
+    MAX_PRICE_TO_LIST_PRICE,
+    SHIP_MODES,
+    SOURCE_DATE_FORMAT,
+)
 from ecom_sales.utils import validate_columns
 
 # Rounding target for monetary values.
@@ -58,6 +64,42 @@ def clean_person_name(col: Column) -> Column:
     s = F.regexp_replace(s, r"[^\p{L}\s'\-.]", "")
     s = F.trim(F.regexp_replace(s, r"\s+", " "))
     return F.when(s == "", F.lit(None).cast("string")).otherwise(s)
+
+
+# Fewer digits than this cannot be a phone number (local numbers have 7).
+_MIN_PHONE_DIGITS = 7
+
+
+def clean_phone(col: Column) -> Column:
+    """Return NULL for phone values that were corrupted in the spreadsheet; keep
+    every other value exactly as delivered (formats vary widely and are valid).
+
+    Corrupted means:
+    * a spreadsheet error code such as ``#ERROR!``, ``#VALUE!`` or ``#N/A``: the
+      value was evaluated as a formula and the number was lost;
+    * a negative number such as ``-4998``: ``555-1234`` was evaluated as a
+      subtraction;
+    * fewer than 7 digits in total.
+
+    Nine-digit values (``563679462``) are kept: they may have lost a leading zero,
+    but restoring it would be a guess. The original value stays in the raw table.
+    """
+    s = F.trim(col)
+    digits = F.length(F.regexp_replace(s, r"\D", ""))
+    corrupted = (
+        s.startswith("#")
+        | s.rlike(r"^-\d+$")
+        | (digits < _MIN_PHONE_DIGITS)
+    )
+    return F.when(~corrupted, s)
+
+
+def clean_us_postal_code(postal_code: Column, country: Column) -> Column:
+    """Restore leading zeros that Excel dropped from US ZIP codes (``2149`` ->
+    ``02149``; ZIP codes in New England and New Jersey start with 0). Only 3- or
+    4-digit values in the United States are changed; everything else is kept."""
+    lost_zeros = (country == "United States") & postal_code.rlike(r"^\d{3,4}$")
+    return F.when(lost_zeros, F.lpad(postal_code, 5, "0")).otherwise(postal_code)
 
 
 def to_money(col: Column) -> Column:
@@ -145,12 +187,50 @@ def _dq_rules() -> List[Tuple[str, Column]]:
             F.col("discount").isNull() | (F.col("discount") < 0) | (F.col("discount") > 1),
         ),
         ("profit is null", F.col("profit").isNull()),
+        (
+            "ship_mode not recognised",
+            F.col("ship_mode").isNull() | ~F.col("ship_mode").isin(*SHIP_MODES),
+        ),
+        ("order_id has conflicting customer, date or ship mode", F.col("_order_conflict")),
+        # Implausible amounts: in the source these have lost their decimal point.
+        ("profit greater than price", F.col("profit") > F.col("price")),
+        (
+            f"loss more than {MAX_LOSS_TO_PRICE}x price",
+            F.col("profit") < -MAX_LOSS_TO_PRICE * F.col("price"),
+        ),
+        (
+            "price far above list price",
+            F.col("price")
+            > F.col("_list_price") * F.col("quantity") * MAX_PRICE_TO_LIST_PRICE,
+        ),
     ]
     rules += [(msg, F.col(_unusable_flag(name))) for name, msg in _UNUSABLE_VALUE_RULES]
     return rules
 
 
-def clean_orders(orders_raw: DataFrame) -> Tuple[DataFrame, DataFrame]:
+def _list_prices(products_raw: Optional[DataFrame]) -> Optional[DataFrame]:
+    """Highest usable list price per product_id (duplicate product rows can carry
+    different prices; the highest keeps the check lenient)."""
+    if products_raw is None:
+        return None
+    validate_columns(products_raw, ["product_id", "price_per_product"], "clean_orders(products)")
+    price = F.expr("try_cast(trim(price_per_product) AS DOUBLE)")
+    return (
+        products_raw.select(F.upper(F.trim("product_id")).alias("product_id"),
+                            price.alias("_list_price"))
+        .where(F.col("_list_price") > 0)
+        .groupBy("product_id")
+        .agg(F.max("_list_price").alias("_list_price"))
+    )
+
+
+def _distinct_count(name: str, window: Window) -> Column:
+    return F.size(F.collect_set(name).over(window))
+
+
+def clean_orders(
+    orders_raw: DataFrame, products_raw: Optional[DataFrame] = None
+) -> Tuple[DataFrame, DataFrame]:
     """Type, standardise and validate order lines.
 
     Returns:
@@ -171,6 +251,14 @@ def clean_orders(orders_raw: DataFrame) -> Tuple[DataFrame, DataFrame]:
         * ``price`` and ``profit`` rounded to 2 dp as DECIMAL(18,2).
         * ``row_id`` must be unique: if two different lines share one, both are
           quarantined because there is no basis for choosing between them.
+        * ``ship_mode`` must be one of ``SHIP_MODES``.
+        * All lines of one ``order_id`` must share the customer, order date and
+          ship mode; otherwise every line of that order is quarantined.
+        * Amounts must be plausible: profit not above price and not below
+          ``-MAX_LOSS_TO_PRICE`` x price; if ``products_raw`` is given, the unit
+          price may not exceed ``MAX_PRICE_TO_LIST_PRICE`` x the product's list
+          price (products missing from the master, or without a usable price,
+          are not checked).
     """
     validate_columns(orders_raw, ORDER_RAW_COLUMNS, "clean_orders")
 
@@ -213,15 +301,31 @@ def clean_orders(orders_raw: DataFrame) -> Tuple[DataFrame, DataFrame]:
         *flags,
     ).withColumn("order_year", F.year("order_date"))
 
+    output_columns = [c for c in typed.columns if not c.startswith("_")]
+
+    by_order = Window.partitionBy("order_id")
     typed = typed.withColumn(
         "_row_id_count",
         F.when(F.col("row_id").isNotNull(), F.count(F.lit(1)).over(Window.partitionBy("row_id"))),
+    ).withColumn(
+        "_order_conflict",
+        F.col("order_id").isNotNull()
+        & (
+            (_distinct_count("customer_id", by_order) > 1)
+            | (_distinct_count("order_date", by_order) > 1)
+            | (_distinct_count("ship_mode", by_order) > 1)
+        ),
     )
 
+    list_prices = _list_prices(products_raw)
+    if list_prices is None:
+        typed = typed.withColumn("_list_price", F.lit(None).cast("double"))
+    else:
+        typed = typed.join(F.broadcast(list_prices), "product_id", "left")
+
     errors = F.array(*[F.when(cond, F.lit(msg)) for msg, cond in _dq_rules()])
-    helpers = ["_row_id_count"] + [_unusable_flag(name) for name, _ in _UNUSABLE_VALUE_RULES]
-    flagged = typed.withColumn("dq_errors", F.filter(errors, lambda e: e.isNotNull())).drop(
-        *helpers
+    flagged = typed.withColumn("dq_errors", F.filter(errors, lambda e: e.isNotNull())).select(
+        *output_columns, "dq_errors"
     )
 
     valid = flagged.filter(F.size("dq_errors") == 0).drop("dq_errors")

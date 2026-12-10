@@ -1,8 +1,11 @@
 """End-to-end tests: source files -> raw -> enriched -> aggregate -> SQL."""
 
+import dataclasses
 import json
 import logging
 import os
+import subprocess
+import sys
 from collections import defaultdict
 from decimal import ROUND_HALF_UP, Decimal
 from unittest.mock import MagicMock
@@ -12,7 +15,7 @@ import pytest
 
 from ecom_sales import config as C
 from ecom_sales import pipeline
-from ecom_sales.exceptions import DataSourceError
+from ecom_sales.exceptions import DataQualityError, DataSourceError
 from ecom_sales.writers import write_table
 
 DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
@@ -72,7 +75,9 @@ def landing(tmp_path):
 
 @pytest.fixture
 def cfg(landing):
-    return C.PipelineConfig(source_dir=str(landing), database="ecom_e2e", table_format="parquet")
+    # The sample has 1 bad line out of 5 (20%), so the quarantine limit is raised.
+    return C.PipelineConfig(source_dir=str(landing), database="ecom_e2e",
+                            table_format="parquet", max_quarantine_ratio=0.25)
 
 
 def test_run_all_end_to_end(spark, cfg):
@@ -119,7 +124,7 @@ def test_run_all_when_every_order_fails_validation(spark, landing, cfg):
         o["Quantity"] = 0
     (landing / C.ORDERS_FILE).write_text(json.dumps(orders))
 
-    stats = pipeline.run_all(spark, cfg)
+    stats = pipeline.run_all(spark, dataclasses.replace(cfg, max_quarantine_ratio=1.0))
 
     assert stats[C.RAW_ORDERS] == 5
     assert stats[C.QUARANTINE_ORDERS] == 5
@@ -127,6 +132,52 @@ def test_run_all_when_every_order_fails_validation(spark, landing, cfg):
     assert stats[C.AGG_PROFIT] == 0
     assert stats[C.ENRICHED_CUSTOMERS] == 2  # dimensions still built, with zero metrics
     assert all(df.count() == 0 for df in pipeline.sql_aggregates(spark, cfg).values())
+
+
+def test_run_all_with_a_clean_delivery_quarantines_nothing(spark, landing, cfg, caplog):
+    orders = json.loads((landing / C.ORDERS_FILE).read_text())
+    (landing / C.ORDERS_FILE).write_text(json.dumps(orders[:4]))  # drop the bad line
+    with caplog.at_level(logging.WARNING, logger="ecom_sales.pipeline"):
+        stats = pipeline.run_all(spark, dataclasses.replace(cfg, max_quarantine_ratio=0.0))
+    assert stats[C.QUARANTINE_ORDERS] == 0
+    assert not any("quarantined" in r.getMessage() for r in caplog.records)
+
+
+def test_run_local_script_can_be_run_twice(landing, tmp_path):
+    """Each run starts a new Spark session, whose catalog does not know the tables
+    left on disk by the previous run."""
+    script = os.path.join(os.path.dirname(DATA_DIR), "scripts", "run_local.py")
+    cmd = [sys.executable, script, "--source-dir", str(landing), "--rows", "1",
+           "--warehouse-dir", str(tmp_path / "warehouse"), "--max-quarantine-ratio", "0.5"]
+    for attempt in (1, 2):
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        assert result.returncode == 0, f"run {attempt} failed:\n{result.stderr[-2000:]}"
+        assert "profit_by_year" in result.stdout
+
+
+def test_default_quarantine_limit_is_five_percent():
+    assert C.PipelineConfig(source_dir="/x").max_quarantine_ratio == 0.05
+
+
+def test_run_all_fails_when_too_many_lines_are_quarantined(spark, cfg):
+    strict = dataclasses.replace(cfg, max_quarantine_ratio=0.1)  # sample: 1 of 5 = 20%
+    with pytest.raises(DataQualityError, match=r"1 of 5 order lines \(20\.0%\)"):
+        pipeline.run_all(spark, strict)
+    # The quarantine table is still written so the bad lines can be investigated.
+    assert spark.table(cfg.table(C.QUARANTINE_ORDERS)).count() == 1
+
+
+def test_run_all_quarantines_lines_priced_far_above_the_list_price(spark, landing, cfg):
+    orders = json.loads((landing / C.ORDERS_FILE).read_text())
+    orders[0]["Price"] = 10.0 * 1000  # P1 lists at 10-11: decimal point lost
+    (landing / C.ORDERS_FILE).write_text(json.dumps(orders))
+
+    stats = pipeline.run_all(spark, dataclasses.replace(cfg, max_quarantine_ratio=0.5))
+
+    assert stats[C.QUARANTINE_ORDERS] == 2
+    errors = [r.dq_errors for r in spark.table(cfg.table(C.QUARANTINE_ORDERS))
+              .filter("row_id = 1").collect()]
+    assert errors == [["price far above list price"]]
 
 
 def test_run_all_fails_fast_on_a_truncated_orders_file(spark, landing, cfg):
@@ -194,20 +245,31 @@ def test_real_data_reconciles_with_independent_python_calculation(spark):
     products = pd.read_csv(os.path.join(DATA_DIR, C.PRODUCTS_FILE))
     customers = pd.read_excel(os.path.join(DATA_DIR, C.CUSTOMERS_FILE))
 
-    # Expected profit by year, computed without Spark: round each line half-up to
-    # 2 dp, then sum.
+    # Lines the pipeline must quarantine, identified without Spark: profit outside
+    # [-5 x price, price], or a unit price over 20x the product's highest list price.
+    list_price = products.groupby("Product ID")["Price per product"].max().to_dict()
+
+    def implausible(o):
+        if o["Profit"] > o["Price"] or o["Profit"] < -5 * o["Price"]:
+            return True
+        lp = list_price.get(o["Product ID"])
+        return lp is not None and o["Price"] > 20 * lp * o["Quantity"]
+
+    kept = [o for o in source_orders if not implausible(o)]
+
+    # Expected profit by year: round each kept line half-up to 2 dp, then sum.
     expected = defaultdict(Decimal)
-    for o in source_orders:
+    for o in kept:
         year = int(o["Order Date"].split("/")[2])
         expected[year] += Decimal(str(o["Profit"])).quantize(Decimal("0.01"), ROUND_HALF_UP)
 
     assert stats[C.RAW_ORDERS] == len(source_orders)
-    assert stats[C.QUARANTINE_ORDERS] == 0
-    assert stats[C.ENRICHED_ORDERS] == len(source_orders)
+    assert stats[C.QUARANTINE_ORDERS] == len(source_orders) - len(kept) == 31
+    assert stats[C.ENRICHED_ORDERS] == len(kept)
     assert stats[C.ENRICHED_CUSTOMERS] == customers["Customer ID"].nunique()
     assert stats[C.ENRICHED_PRODUCTS] == products["Product ID"].nunique()
     known = set(products["Product ID"])
-    assert stats["unknown_product_lines"] == sum(o["Product ID"] not in known for o in source_orders)
+    assert stats["unknown_product_lines"] == sum(o["Product ID"] not in known for o in kept)
 
     results = pipeline.sql_aggregates(spark, cfg)
     actual = {r.order_year: r.total_profit for r in results["profit_by_year"].collect()}

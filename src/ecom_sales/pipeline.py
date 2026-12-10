@@ -11,6 +11,7 @@ from ecom_sales import config as C
 from ecom_sales.aggregation import build_profit_aggregate
 from ecom_sales.cleaning import clean_orders
 from ecom_sales.enrichment import enrich_customers, enrich_orders, enrich_products
+from ecom_sales.exceptions import DataQualityError
 from ecom_sales.readers import read_customers, read_orders, read_products
 from ecom_sales.sql_queries import run_profit_queries
 from ecom_sales.writers import write_table
@@ -47,7 +48,9 @@ def configure_session(spark: SparkSession) -> None:
 
 def _clean_orders(spark: SparkSession, cfg: C.PipelineConfig):
     configure_session(spark)
-    return clean_orders(spark.table(cfg.table(C.RAW_ORDERS)))
+    return clean_orders(
+        spark.table(cfg.table(C.RAW_ORDERS)), spark.table(cfg.table(C.RAW_PRODUCTS))
+    )
 
 
 # Task 2 -----------------------------------------------------------------------
@@ -65,17 +68,36 @@ def build_enriched_dimensions(spark: SparkSession, cfg: C.PipelineConfig) -> Dic
     }
 
 
+def _check_quarantine_ratio(rejected: int, valid: int, cfg: C.PipelineConfig) -> None:
+    total = rejected + valid
+    ratio = rejected / total if total else 0.0
+    if ratio > cfg.max_quarantine_ratio:
+        raise DataQualityError(
+            f"{rejected} of {total} order lines ({ratio:.1%}) failed data-quality rules, "
+            f"above the limit of {cfg.max_quarantine_ratio:.1%}. See table "
+            f"{cfg.table(C.QUARANTINE_ORDERS)}; enriched_orders was not updated."
+        )
+
+
 # Task 3 -----------------------------------------------------------------------
 def build_enriched_orders(spark: SparkSession, cfg: C.PipelineConfig) -> Dict[str, int]:
-    """Enriched orders, plus a quarantine table for rows that fail DQ rules."""
+    """Enriched orders, plus a quarantine table for rows that fail DQ rules.
+
+    Raises DataQualityError, after writing the quarantine table but before writing
+    enriched_orders, if more than ``cfg.max_quarantine_ratio`` of the lines fail.
+    """
     orders_valid, orders_rejected = _clean_orders(spark, cfg)
+    write_table(orders_rejected, cfg.table(C.QUARANTINE_ORDERS), cfg.table_format)
+    _check_quarantine_ratio(
+        spark.table(cfg.table(C.QUARANTINE_ORDERS)).count(), orders_valid.count(), cfg
+    )
+
     enriched = enrich_orders(
         orders_valid,
         spark.table(cfg.table(C.ENRICHED_CUSTOMERS)),
         spark.table(cfg.table(C.ENRICHED_PRODUCTS)),
     )
     write_table(enriched, cfg.table(C.ENRICHED_ORDERS), cfg.table_format)
-    write_table(orders_rejected, cfg.table(C.QUARANTINE_ORDERS), cfg.table_format)
 
     written = spark.table(cfg.table(C.ENRICHED_ORDERS))
     stats = {

@@ -49,7 +49,7 @@ def spark(tmp_path_factory):
 
 def order(
     row_id=1,
-    order_id="CA-2016-000001",
+    order_id=None,
     order_date="21/8/2016",
     ship_date="25/8/2016",
     ship_mode="Standard Class",
@@ -60,7 +60,13 @@ def order(
     discount=0.0,
     profit=1.0,
 ):
-    """One raw order line (tuple in RAW_ORDERS_DDL order) with sensible defaults."""
+    """One raw order line (tuple in RAW_ORDERS_DDL order) with sensible defaults.
+
+    Unless given, each line gets its own order_id (from row_id), so lines that
+    differ in customer, date or ship mode do not form an inconsistent order.
+    """
+    if order_id is None:
+        order_id = f"CA-2016-{row_id}"
     return (
         row_id, order_id, order_date, ship_date, ship_mode, customer_id,
         product_id, quantity, price, discount, profit,

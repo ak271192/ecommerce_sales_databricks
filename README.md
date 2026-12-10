@@ -105,15 +105,6 @@ python scripts/run_local.py --max-quarantine-ratio 0.2   # tolerate more bad lin
 ```
 It rebuilds every table under `.local_warehouse/` (deleted at the start of each run; `--warehouse-dir` changes the location), prints row counts and data-quality stats, then prints the four SQL outputs. If more than 5% of order lines are quarantined it stops with `DataQualityError`; the lines are in the `quarantine_orders` table.
 
-#### Troubleshooting
-| Error | Cause and fix |
-|---|---|
-| `JAVA_GATEWAY_EXITED` / `Unable to locate a Java Runtime` | Java is not installed or `JAVA_HOME` is not set in this terminal. Repeat step 1 and check `java -version` |
-| `UnsupportedClassVersionError` or other Java errors at start-up | Wrong Java version. Use JDK 11 or 17 |
-| `ModuleNotFoundError: pyspark` (or `ecom_sales`) | The virtual environment is not active. Run `source .venv/bin/activate` from the repo root |
-| `DataSourceError: ... not found` | The source files are missing from `data/`, or named differently (see step 4) |
-| Spark cannot bind to an address / hostname warnings | Run `export SPARK_LOCAL_IP=127.0.0.1` and try again (common on VPNs) |
-
 ## Data-quality findings and how they are handled
 
 I profiled the source data before writing the rules.
